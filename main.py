@@ -1,35 +1,29 @@
 #!/usr/bin/env python3
-"""Undervisited Radar: prediksi game Roblox yang akan breakout.
+"""Radar Undervisited: peringkat game Roblox yang diprediksi breakout.
 
-Membaca satu snapshot JSON dan menulis daftar peringkat maksimal 10 id game
-(visits < 25.000) yang diperkirakan menembus 100.000 visits dalam 30 hari
-berikutnya.
+Program membaca satu snapshot JSON berisi catatan game Roblox lalu menulis
+peringkat maksimal 10 id game (visits di bawah 25.000) yang paling mungkin
+menembus 100.000 visits dalam 30 hari ke depan.
 
-Kontrak I/O: baca /input/<id>.in, tulis /output/<id>.out. Bila direktori
-/input tidak ada, baca stdin dan tulis stdout sebagai fallback.
+Cara pakai (grader): program membaca /input/<id>.in dan menulis
+/output/<id>.out. Kalau direktori /input tidak ada, program membaca stdin
+dan menulis stdout. Untuk tes lokal bisa juga dipanggil sebagai
+``main.py <input> [output]``.
 
-Metode (dikalibrasi dari 12 snapshot latih di kit):
-  * Drift platform diukur dari game mapan (visits >= 25.000): median rasio
-    trafik 7 hari terakhir vs 7 hari sebelumnya. Drift memisahkan jenis
-    minggu dengan bersih di data latih: tanpa-breakout < 0.89, quiet
-    0.92-0.97, normal 0.99-1.02, viral 1.16-1.18.
-  * Spike satu hari dipotong: lompatan harian > 3x dari hari sebelumnya
-    adalah ciri spike yang padam (0 dari 57 breakout di data latih punya
-    lompatan > 2.5x). Deret dipotong tepat sebelum lompatan agar slope dan
-    level dihitung dari baseline sejati.
-  * Skor per game: slope log-linear berbobot-recency pada deret bersih,
-    level 3 hari terakhir, dan staying power (favorites/visits +
-    avg_session_min). Proyeksi 30 hari dengan compounding teredam
-    dibandingkan dengan kebutuhan visits menuju 100.000.
-  * Game berumur pendek (riwayat 1-4 hari) adalah lotre: slope dari 3-4
-    titik sangat berisik dan game n<=2 hampir tidak terprediksi (9 dari
-    ~130 game n<=2 di data latih breakout, tanpa pemisah jelas dari
-    favorites/session). Karena itu slope di-shrink berdasarkan panjang
-    riwayat (faktor n/(n+2)) dan game n<=2 kena penalti skor -1.5, supaya
-    mereka hanya mengisi slot bawah di minggu viral, bukan peringkat atas.
-  * Jumlah pick mengikuti rezim minggu: quiet 2, normal 6, viral 10;
-    minggu tanpa breakout -> list kosong. Di minggu quiet, pick ke-3
-    hampir selalu salah di data latih (p01/p02 turun 0.61 -> 0.47).
+Gagasan intinya, dikalibrasi dari 12 snapshot latih di kit:
+  * Arah angin platform diukur dari game mapan (visits >= 25.000):
+    median rasio trafik 7 hari terakhir terhadap 7 hari sebelumnya,
+    dicampur rasio 3 hari terakhir terhadap 4 hari tengahnya. Drift ini
+    membedakan minggu tanpa breakout, minggu quiet, normal, dan viral,
+    dan jumlah pick mengikuti rezimnya (0, 2, 6, atau 10).
+  * Deret harian tiap game dibersihkan dulu: lonjakan satu hari yang
+    padam dipotong, nilai ekstrem tunggal di-winsorize, lalu slope
+    log-linear berbobot-recency dihitung dan di-shrink menurut panjang
+    riwayat — riwayat 1-2 hari terlalu berisik untuk dipercaya penuh.
+  * Skor tiap game membandingkan proyeksi 30 hari (level terakhir yang
+    dikompound dengan laju teredam) dengan sisa visits menuju 100.000,
+    dikoreksi staying power (rasio favorites dan durasi sesi) serta
+    penalti fade untuk game yang puncaknya sudah lewat.
 
 Python 3.13, standard library saja, deterministik, tanpa network.
 """
@@ -55,8 +49,8 @@ PICKS_NORMAL = 6
 PICKS_VIRAL = 10
 
 # Kalibrasi riwayat pendek.
-SHRINK_K = 2.0             # slope *= n / (n + SHRINK_K)
-NEW_GAME_PENALTY = 1.5     # penalti skor untuk game riwayat <= 2 hari
+SHRINK_K = 2.0              # slope *= n / (n + SHRINK_K)
+NEW_GAME_PENALTY = 1.5      # penalti skor untuk game riwayat <= 2 hari
 
 # Parameter skoring.
 RECENCY_DECAY = 0.80        # bobot eksponensial hari terakhir
@@ -68,27 +62,34 @@ SPIKE_JUMP = 3.0            # rasio lompatan harian = spike
 SPIKE_MIN_VALUE = 100       # lompatan di bawah ini diabaikan (noise kecil)
 
 
-def clamp(x, lo, hi):
-    return lo if x < lo else (hi if x > hi else x)
+def clamp(value, low, high):
+    if value < low:
+        return low
+    if value > high:
+        return high
+    return value
 
 
-def active_days(game):
-    """Deret daily_visits sejak game rilis (buang nol pra-rilis)."""
+def recent_series(game):
+    """Deret daily_visits sejak game rilis (nol pra-rilis dibuang).
+
+    Deret dipotong ke days_since_release hari terakhir; bila kosong,
+    kembalikan [0] supaya langkah berikut selalu punya deret.
+    """
     raw = game.get("daily_visits") or []
-    days = max(1, int(game.get("days_since_release", 1)))
-    series = [max(0, int(v)) for v in raw]
-    if not series:
+    age = max(1, int(game.get("days_since_release", 1)))
+    cleaned = [max(0, int(v)) for v in raw]
+    if not cleaned:
         return [0]
-    return series[-min(len(series), days):]
+    return cleaned[-min(len(cleaned), age):]
 
 
-def despike(series):
+def cut_spike(series):
     """Potong deret tepat sebelum lompatan harian > 3x (spike satu hari).
 
-    Data pasca-spike terkontaminasi (spike lalu padam dalam hitungan hari);
-    baseline pra-spike adalah level sejati game. Di data latih, tidak satu
-    pun breakout yang punya lompatan > 2.5x, sementara ratusan game
-    non-breakout memilikinya.
+    Spike lalu padam dalam hitungan hari, jadi data pasca-spike bukan
+    baseline sejati game. Di data latih tidak satu pun breakout yang
+    punya lompatan > 2.5x, sementara ratusan game non-breakout punya.
     """
     for i in range(1, len(series)):
         prev = series[i - 1]
@@ -97,53 +98,65 @@ def despike(series):
     return list(series)
 
 
-def winsorize(series):
-    """Cap nilai terbesar ke 2.5x nilai terbesar kedua bila jauh lebih besar.
+def cap_outlier(series):
+    """Winsorize: cap nilai terbesar ke 2.5x nilai terbesar kedua.
 
-    Menghilangkan sisa pengaruh satu hari ekstrem yang lolos dari despike
-    (mis. spike di hari terakhir tanpa hari pembanding sesudahnya).
+    Hanya bila deret punya >= 3 titik dan nilai terbesarnya jauh di atas
+    yang kedua — menghilangkan sisa satu hari ekstrem yang lolos dari
+    pemotongan spike (mis. spike di hari terakhir).
     """
     if len(series) < 3:
         return list(series)
-    ordered = sorted(series, reverse=True)
-    if ordered[0] > 2.5 * max(1, ordered[1]):
-        cap = 2.5 * ordered[1]
-        return [min(v, cap) for v in series]
+    ranked = sorted(series, reverse=True)
+    if ranked[0] > 2.5 * max(1, ranked[1]):
+        limit = 2.5 * ranked[1]
+        return [min(v, limit) for v in series]
     return list(series)
 
 
-def log_slope(series):
-    """Regresi linear berbobot-recency pada log1p deret; laju harian."""
+def weighted_log_slope(series):
+    """Regresi linear berbobot-recency pada log1p deret; laju harian.
+
+    Bobot hari ke-i adalah 0.80^(n-1-i) sehingga hari terakhir paling
+    berpengaruh. Hasil di-clamp ke [-0.10, 0.35].
+    """
     n = len(series)
     if n < 2:
         return 0.0
     weights = [RECENCY_DECAY ** (n - 1 - i) for i in range(n)]
-    total_w = sum(weights)
+    total = sum(weights)
     xs = list(range(n))
     ys = [math.log1p(v) for v in series]
-    x_bar = sum(w * x for w, x in zip(weights, xs)) / total_w
-    y_bar = sum(w * y for w, y in zip(weights, ys)) / total_w
-    denom = sum(w * (x - x_bar) ** 2 for w, x in zip(weights, xs))
+    x_mean = sum(w * x for w, x in zip(weights, xs)) / total
+    y_mean = sum(w * y for w, y in zip(weights, ys)) / total
+    denom = sum(w * (x - x_mean) ** 2 for w, x in zip(weights, xs))
     if denom <= 1e-12:
         return 0.0
-    num = sum(w * (x - x_bar) * (y - y_bar)
-              for w, x, y in zip(weights, xs, ys))
-    return clamp(num / denom, -0.10, SLOPE_CLAMP)
+    numer = sum(w * (x - x_mean) * (y - y_mean)
+                for w, x, y in zip(weights, xs, ys))
+    return clamp(numer / denom, -0.10, SLOPE_CLAMP)
 
 
-def stay_factor(game):
+def staying_power(game):
     """Staying power 0..1 dari rasio favorites/visits + durasi sesi."""
     visits = max(0, int(game.get("visits", 0)))
     favorites = max(0, int(game.get("favorites", 0)))
     fav_rate = (favorites + 10.0) / (visits + 200.0)
     fav_norm = fav_rate / (fav_rate + 0.035)
-    sess = max(0.0, float(game.get("avg_session_min", 0.0)))
-    sess_norm = sess / (sess + 9.0)
+    session = max(0.0, float(game.get("avg_session_min", 0.0)))
+    sess_norm = session / (session + 9.0)
     return 0.55 * fav_norm + 0.45 * sess_norm
 
 
 def platform_drift(games):
-    """Drift trafik platform dari game mapan (tidak eligible, jadi netral)."""
+    """Drift trafik platform dari game mapan (tidak eligible, jadi netral).
+
+    Untuk tiap game mapan (visits >= 25.000, umur >= 14 hari, 14 hari
+    data): rasio jumlah visits 7 hari terakhir vs 7 hari sebelumnya,
+    plus rasio rata-rata 3 hari terakhir vs rata-rata 4 hari tengah.
+    Drift = clamp(0.65*median7 + 0.35*median3, 0.40, 2.20); bila tidak
+    ada game mapan, drift = 1.0.
+    """
     ratios_7d = []
     ratios_3d = []
     for g in games:
@@ -154,13 +167,14 @@ def platform_drift(games):
         raw = g.get("daily_visits") or []
         if len(raw) < 14:
             continue
-        d = [max(0, int(v)) for v in raw[-14:]]
-        first7, last7 = sum(d[:7]), sum(d[7:])
+        window = [max(0, int(v)) for v in raw[-14:]]
+        first7 = sum(window[:7])
+        last7 = sum(window[7:])
         if first7 < 100:
             continue
         ratios_7d.append(last7 / first7)
-        mid4 = sum(d[7:11]) / 4.0
-        last3 = sum(d[11:]) / 3.0
+        mid4 = sum(window[7:11]) / 4.0
+        last3 = sum(window[11:]) / 3.0
         if mid4 >= 10.0:
             ratios_3d.append(last3 / mid4)
     if not ratios_7d:
@@ -170,8 +184,12 @@ def platform_drift(games):
     return clamp(0.65 * med_7d + 0.35 * med_3d, 0.40, 2.20)
 
 
-def project_30d(level, growth):
-    """Akumulasi visits 30 hari dari level harian + laju teredam."""
+def forecast_30d(level, growth):
+    """Akumulasi visits 30 hari dari level harian + laju teredam.
+
+    Tiap hari laju kumulatif bertambah `growth` lalu `growth` dikali
+    0.96; level hari itu = level * exp(clamp(cum, -3, 3)).
+    """
     if level <= 0:
         return 0.0
     total = 0.0
@@ -184,15 +202,15 @@ def project_30d(level, growth):
     return total
 
 
-def score_game(game, drift):
+def rank_score(game, drift):
     """Skor ranking satu game eligible; makin besar makin yakin breakout."""
     visits = max(0, int(game.get("visits", 0)))
-    series = winsorize(despike(active_days(game)))
+    series = cap_outlier(cut_spike(recent_series(game)))
     n = len(series)
     # Shrinkage: slope dari riwayat pendek jauh lebih berisik, jadi
     # ditarik ke nol sebanding dengan pendeknya riwayat.
-    slope = log_slope(series) * n / (n + SHRINK_K)
-    stay = stay_factor(game)
+    slope = weighted_log_slope(series) * n / (n + SHRINK_K)
+    stay = staying_power(game)
     last3 = sum(series[-3:]) / min(3, n)
 
     if n <= 2:
@@ -203,7 +221,6 @@ def score_game(game, drift):
         return base + 2.2 * (stay - 0.5) + bonus - NEW_GAME_PENALTY
 
     # Momentum: level 3 hari terakhir vs 3 hari pertama deret bersih.
-    # Mengukur pertumbuhan sepanjang jendela, bukan hanya sepertiga akhir.
     first3 = sum(series[:3]) / min(3, n)
     momentum = clamp(math.log((last3 + 5.0) / (first3 + 5.0)), -0.8, 1.2)
 
@@ -214,7 +231,7 @@ def score_game(game, drift):
         + 0.03 * momentum,
         -0.12, 0.22,
     )
-    projected = project_30d(last3, growth)
+    projected = forecast_30d(last3, growth)
     needed = max(1, TARGET_VISITS - visits)
     reach = projected / needed
 
@@ -233,7 +250,8 @@ def score_game(game, drift):
             + 0.3 * math.log(max(0.15, fade_mult)))
 
 
-def predict(snapshot):
+def rank_games(snapshot):
+    """Peringkat id game eligible; list kosong di minggu tanpa breakout."""
     games = snapshot.get("games") or []
     drift = platform_drift(games)
 
@@ -249,22 +267,22 @@ def predict(snapshot):
         if not gid or gid in seen or visits >= MAX_VISITS:
             continue
         seen.add(gid)
-        scored.append((score_game(g, drift), gid))
+        scored.append((rank_score(g, drift), gid))
     # Urutan deterministik: skor turun, lalu id naik sebagai tie-breaker.
-    scored.sort(key=lambda t: (-t[0], t[1]))
+    scored.sort(key=lambda item: (-item[0], item[1]))
 
     if drift >= DRIFT_VIRAL:
-        k = PICKS_VIRAL
+        limit = PICKS_VIRAL
     elif drift >= DRIFT_NORMAL:
-        k = PICKS_NORMAL
+        limit = PICKS_NORMAL
     else:
-        k = PICKS_QUIET
-    return [gid for _, gid in scored[:k]]
+        limit = PICKS_QUIET
+    return [gid for _, gid in scored[:limit]]
 
 
-def run_file(in_path, out_path):
+def write_answer(in_path, out_path):
     snapshot = json.loads(Path(in_path).read_text(encoding="utf-8"))
-    ranked = predict(snapshot)
+    ranked = rank_games(snapshot)
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     Path(out_path).write_text(
         json.dumps({"ranked": ranked}, separators=(",", ":")) + "\n",
@@ -274,17 +292,22 @@ def run_file(in_path, out_path):
 
 def main():
     # Argumen eksplisit (untuk tes lokal): main.py <input> [output].
+    # Bila path yang disebut tidak ada, laporkan kesalahan dan berhenti —
+    # jangan diam-diam beralih ke /input, supaya tes lokal yang salah
+    # ketik tidak malah memproses snapshot lain tanpa disadari.
     if len(sys.argv) >= 2:
         arg = Path(sys.argv[1])
         if arg.is_file():
             if len(sys.argv) >= 3:
-                run_file(arg, sys.argv[2])
+                write_answer(arg, sys.argv[2])
             else:
                 snapshot = json.loads(arg.read_text(encoding="utf-8"))
                 sys.stdout.write(
-                    json.dumps({"ranked": predict(snapshot)},
+                    json.dumps({"ranked": rank_games(snapshot)},
                                separators=(",", ":")) + "\n")
             return
+        sys.stderr.write(f"input tidak ditemukan: {arg}\n")
+        raise SystemExit(2)
 
     input_dir = Path("/input")
     output_dir = Path("/output")
@@ -292,14 +315,14 @@ def main():
         in_files = sorted(input_dir.glob("*.in"))
         if in_files:
             for in_path in in_files:
-                run_file(in_path, output_dir / (in_path.stem + ".out"))
+                write_answer(in_path, output_dir / (in_path.stem + ".out"))
             return
 
     # Fallback stdin -> stdout hanya bila /input tidak ada (atau kosong).
     raw = sys.stdin.read().strip()
     if raw:
         snapshot = json.loads(raw)
-        ranked = predict(snapshot)
+        ranked = rank_games(snapshot)
     else:
         ranked = []
     sys.stdout.write(
